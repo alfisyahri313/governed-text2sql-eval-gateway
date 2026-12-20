@@ -1,0 +1,208 @@
+version: 1
+warehouse_dialect: duckdb
+
+governance:
+  max_limit: 500
+  default_limit: 100
+  max_joins: 3
+  max_ctes: 2
+  max_subqueries: 2
+  max_complexity_score: 12
+  max_bytes_billed: 50000000
+  disallow_select_star: true
+  allowed_schemas:
+    - main
+  blocked_tables:
+    - raw_pii_users
+    - internal_secrets
+
+tables:
+  fct_orders:
+    description: "Order-grain fact table covering completed, refunded, and cancelled orders."
+    grain: order_id
+    primary_key: order_id
+    columns:
+      order_id:
+        type: varchar
+        role: pk
+        description: "Unique order identifier."
+      customer_id:
+        type: varchar
+        role: fk
+        description: "Foreign key to dim_customers."
+      campaign_id:
+        type: varchar
+        role: fk
+        description: "Last-touch campaign foreign key (nullable for direct/unattributed orders)."
+      order_date:
+        type: date
+        role: dimension
+        description: "Calendar date when the order was placed."
+      status:
+        type: varchar
+        role: dimension
+        description: "Order status: completed, refunded, or cancelled."
+      gross_revenue:
+        type: double
+        role: measure
+        description: "Pre-discount order total in USD."
+      discount_amount:
+        type: double
+        role: measure
+        description: "Discount applied to the order in USD."
+      net_revenue:
+        type: double
+        role: measure
+        description: "Net revenue in USD (gross_revenue - discount_amount)."
+      item_count:
+        type: integer
+        role: measure
+        description: "Total units included in the order."
+
+  fct_sessions:
+    description: "Session-grain fact table for web and app traffic attributed to campaigns."
+    grain: session_id
+    primary_key: session_id
+    columns:
+      session_id:
+        type: varchar
+        role: pk
+        description: "Unique session identifier."
+      customer_id:
+        type: varchar
+        role: fk
+        description: "Foreign key to dim_customers (nullable for anonymous sessions)."
+      campaign_id:
+        type: varchar
+        role: fk
+        description: "Attributed campaign foreign key (nullable)."
+      session_date:
+        type: date
+        role: dimension
+        description: "Calendar date of the session."
+      device_type:
+        type: varchar
+        role: dimension
+        description: "Device category: desktop, mobile, or tablet."
+      converted:
+        type: boolean
+        role: measure
+        description: "True when the session converted into a completed order."
+      session_duration_sec:
+        type: integer
+        role: measure
+        description: "Session length in seconds."
+
+  dim_customers:
+    description: "Non-PII customer profile dimension for segmentation."
+    grain: customer_id
+    primary_key: customer_id
+    columns:
+      customer_id:
+        type: varchar
+        role: pk
+        description: "Unique customer identifier."
+      signup_date:
+        type: date
+        role: dimension
+        description: "Customer signup date."
+      region:
+        type: varchar
+        role: dimension
+        description: "Geographic region: NA, EU, APAC, or LATAM."
+      tier:
+        type: varchar
+        role: dimension
+        description: "Loyalty tier: standard, plus, or vip."
+    restricted_columns:
+      - email
+      - phone
+
+  dim_campaigns:
+    description: "Marketing campaign metadata and allocated spend."
+    grain: campaign_id
+    primary_key: campaign_id
+    columns:
+      campaign_id:
+        type: varchar
+        role: pk
+        description: "Unique campaign identifier."
+      campaign_name:
+        type: varchar
+        role: dimension
+        description: "Human-readable campaign name."
+      channel:
+        type: varchar
+        role: dimension
+        description: "Acquisition channel: paid_search, email, social, or organic."
+      budget_usd:
+        type: double
+        role: measure
+        description: "Allocated campaign budget in USD."
+      start_date:
+        type: date
+        role: dimension
+        description: "Campaign start date."
+      end_date:
+        type: date
+        role: dimension
+        description: "Campaign end date."
+
+joins:
+  - name: orders_to_customers
+    left_table: fct_orders
+    right_table: dim_customers
+    on_condition: "fct_orders.customer_id = dim_customers.customer_id"
+    type: inner
+    cardinality: many_to_one
+  - name: orders_to_campaigns
+    left_table: fct_orders
+    right_table: dim_campaigns
+    on_condition: "fct_orders.campaign_id = dim_campaigns.campaign_id"
+    type: left
+    cardinality: many_to_one
+  - name: sessions_to_campaigns
+    left_table: fct_sessions
+    right_table: dim_campaigns
+    on_condition: "fct_sessions.campaign_id = dim_campaigns.campaign_id"
+    type: left
+    cardinality: many_to_one
+  - name: sessions_to_customers
+    left_table: fct_sessions
+    right_table: dim_customers
+    on_condition: "fct_sessions.customer_id = dim_customers.customer_id"
+    type: left
+    cardinality: many_to_one
+
+metrics:
+  total_net_revenue:
+    description: "Sum of net revenue for completed orders."
+    formula: "SUM(CASE WHEN fct_orders.status = 'completed' THEN fct_orders.net_revenue ELSE 0 END)"
+    base_table: fct_orders
+    synonyms: ["net revenue", "revenue", "sales"]
+  order_count:
+    description: "Count of completed orders."
+    formula: "COUNT(CASE WHEN fct_orders.status = 'completed' THEN fct_orders.order_id END)"
+    base_table: fct_orders
+    synonyms: ["orders", "completed orders"]
+  aov:
+    description: "Average order value across completed orders."
+    formula: "SUM(CASE WHEN fct_orders.status = 'completed' THEN fct_orders.net_revenue ELSE 0 END) / NULLIF(COUNT(CASE WHEN fct_orders.status = 'completed' THEN fct_orders.order_id END), 0)"
+    base_table: fct_orders
+    synonyms: ["average order value", "basket size"]
+  refund_rate:
+    description: "Share of orders that were refunded."
+    formula: "COUNT(CASE WHEN fct_orders.status = 'refunded' THEN 1 END) * 1.0 / NULLIF(COUNT(*), 0)"
+    base_table: fct_orders
+    synonyms: ["refunds", "return rate"]
+  conversion_rate:
+    description: "Share of sessions that converted into an order."
+    formula: "AVG(CASE WHEN fct_sessions.converted THEN 1.0 ELSE 0.0 END)"
+    base_table: fct_sessions
+    synonyms: ["cvr", "session conversion"]
+  roas:
+    description: "Return on ad spend computed at campaign grain before dividing by budget to avoid join fan-out."
+    formula: "ROUND(rev_by_campaign.revenue / NULLIF(dim_campaigns.budget_usd, 0), 2)"
+    base_table: fct_orders
+    required_joins: ["orders_to_campaigns"]
+    synonyms: ["return on ad spend", "campaign roi"]
